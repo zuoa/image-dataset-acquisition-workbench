@@ -1,6 +1,7 @@
 import hashlib
 import json
 import re
+import sqlite3
 import threading
 import zipfile
 from datetime import datetime
@@ -48,6 +49,59 @@ def test_capture_is_lossless_and_crop_coordinates_match(archive):
     assert original.getpixel((0, 0)) == (30, 90, 160)
 
 
+@pytest.mark.parametrize(
+    ("degrees", "expected_region"),
+    [(0, (1, 1, 3, 2)), (90, (2, 1, 2, 3)), (180, (3, 2, 3, 2)), (270, (1, 3, 2, 3))],
+)
+def test_photo_rotation_preserves_pixels_and_template_crops(tmp_path, degrees, expected_region):
+    workspace = Workspace(tmp_path / "rotation")
+    dataset = workspace.save_dataset("相机旋转")
+    batch = workspace.save_batch(dataset, "第一批")
+    image = Image.frombytes("RGB", (7, 5), bytes(range(105)))
+    region = dict(name="样本", x=1, y=1, w=3, h=2)
+    template = workspace.save_template(dataset, "相机坐标", *image.size, [region])
+    photo_id = workspace.add_photo(
+        image, dataset, batch, regions=[region], template=template, rotation_degrees=degrees
+    )
+    workspace.reprocess(photo_id, template)
+    photo = workspace.photo(photo_id)
+    expected = image.rotate(-degrees, expand=True)
+    expected_crop = image.crop((1, 1, 4, 3)).rotate(-degrees, expand=True)
+    assert (photo["width"], photo["height"]) == expected.size
+    assert json.loads(photo["metadata"]).get("rotation_degrees", 0) == degrees
+    with Image.open(workspace.path(photo["original"])) as original:
+        assert original.tobytes() == expected.tobytes()
+    versions = json.loads(photo["processing"])
+    assert len(versions) == 2
+    for version in versions:
+        crop = version["crops"][0]
+        assert tuple(crop["region"][key] for key in ("x", "y", "w", "h")) == expected_region
+        with Image.open(workspace.path(crop["path"])) as saved_crop:
+            assert saved_crop.size == expected_crop.size
+            assert saved_crop.tobytes() == expected_crop.tobytes()
+
+
+def test_zip_roundtrip_preserves_rotated_photo_and_its_template(tmp_path):
+    workspace = Workspace(tmp_path / "archive")
+    dataset = workspace.save_dataset("旋转归档")
+    batch = workspace.save_batch(dataset, "批次")
+    workspace.save_template(dataset, "左上热区", 7, 5, [dict(name="样本", x=0, y=0, w=3, h=2)])
+    photo_id = workspace.add_photo(
+        Image.frombytes("RGB", (7, 5), bytes(range(105))), dataset, batch, rotation_degrees=90
+    )
+    original = workspace.path(workspace.photo(photo_id)["original"]).read_bytes()
+    archive = tmp_path / "rotation.zip"
+    workspace.export_zip(archive, dataset)
+    restored_dataset = workspace.import_zip(archive)
+    restored = workspace.photos(dataset_id=restored_dataset)[0]
+    assert workspace.path(restored["original"]).read_bytes() == original
+    assert json.loads(restored["metadata"])["rotation_degrees"] == 90
+    workspace.reprocess(restored["id"], workspace.templates(restored_dataset)[0])
+    history = json.loads(workspace.photo(restored["id"])["processing"])
+    with Image.open(workspace.path(history[0]["crops"][0]["path"])) as crop:
+        assert crop.size == (2, 3)
+
+
 def test_image_names_survive_capture_import_reprocessing_and_export(archive, tmp_path):
     workspace, dataset, batch, template, photo_id = archive
     source = tmp_path / "外部图片.jpg"
@@ -65,7 +119,7 @@ def test_image_names_survive_capture_import_reprocessing_and_export(archive, tmp
                 paths.append(crop["path"])
     names = [Path(path).name for path in paths]
     assert len(names) == len(set(names)) == 5
-    assert all(Path(path).parent.as_posix() == "images" for path in paths)
+    assert {Path(path).parent.as_posix() for path in paths} == {f"datasets/番茄表面--{dataset}/第一批--{batch}"}
     for photo in workspace.photos():
         name = Path(photo["original"]).name
         assert re.fullmatch(r"\d{8}_\d{6}_\d{6}_\d{6}\.png", name)
@@ -75,15 +129,79 @@ def test_image_names_survive_capture_import_reprocessing_and_export(archive, tmp
     workspace.export_zip(destination, dataset)
     with zipfile.ZipFile(destination) as exported:
         manifest = json.loads(exported.read("manifest.json"))
+        assert set(manifest["files"]) == {f"images/{name}" for name in names}
+        originals = {photo["original"] for photo in manifest["photos"]}
         for original, entry in manifest["files"].items():
             assert Path(entry["path"]).name == Path(original).name
-            assert entry["path"].startswith(
-                "originals/" if original in {photo["original"] for photo in workspace.photos()} else "crops/"
-            )
+            assert entry["path"].startswith("originals/" if original in originals else "crops/")
     restored = workspace.import_zip(destination)
-    assert all(Path(photo["original"]).parent.as_posix() == "images"
-               for photo in workspace.photos(dataset_id=restored))
-    assert not any(path.is_dir() for path in (workspace.root / "images").iterdir())
+    restored_batch = workspace.batches(restored)[0]["id"]
+    assert {Path(photo["original"]).parent.as_posix() for photo in workspace.photos(dataset_id=restored)} == {
+        f"datasets/番茄表面--{restored}/第一批--{restored_batch}"
+    }
+    assert not (workspace.root / "images").exists()
+
+
+@pytest.mark.parametrize(
+    ("name", "dataset_prefix", "batch_prefix"),
+    [
+        ("自然光 / 第一批：A组", "自然光-第一批-A组", "自然光-第一批-A组"),
+        (" /A\\B:C?*<>|. ", "A-B-C", "A-B-C"),
+        ("..", "dataset", "batch"),
+        ("***", "dataset", "batch"),
+        ("CON", "CON", "CON"),
+        ("中文" * 100, "中文" * 4, "中文" * 4),
+    ],
+)
+def test_dataset_and_batch_tree_uses_safe_names_and_survives_renames(
+    tmp_path, name, dataset_prefix, batch_prefix
+):
+    workspace = Workspace(tmp_path / "tree")
+    dataset = workspace.save_dataset(name)
+    batch = workspace.save_batch(dataset, name)
+    same_name_batch = workspace.save_batch(dataset, name)
+    image = Image.new("RGB", (8, 8), "teal")
+    first = workspace.add_photo(image, dataset, batch)
+    other = workspace.add_photo(image, dataset, same_name_batch)
+    parent = f"datasets/{dataset_prefix}--{dataset}"
+    folder = f"{parent}/{batch_prefix}--{batch}"
+    assert Path(workspace.photo(first)["original"]).parent.as_posix() == folder
+    assert Path(workspace.photo(other)["original"]).parent.as_posix() == f"{parent}/{batch_prefix}--{same_name_batch}"
+    assert workspace.datasets()[0]["name"] == name.strip()
+    assert {b["name"] for b in workspace.batches(dataset)} == {name.strip()}
+
+    workspace.save_dataset("改名后的数据集", dataset_id=dataset)
+    workspace.save_batch(dataset, "改名后的批次", batch_id=batch)
+    workspace = Workspace(workspace.root)
+    source = workspace.new_recording_path()
+    source.write_bytes(b"video")
+    workspace.add_video(source, dataset, batch, duration_ms=1)
+    assert Path(workspace.videos()[0]["original"]).parent.as_posix() == folder
+
+
+def test_same_filenames_across_batches_are_unique_in_dataset_zip(tmp_path, monkeypatch):
+    workspace = Workspace(tmp_path / "tree")
+    dataset = workspace.save_dataset("实验")
+    first = workspace.save_batch(dataset, "甲")
+    second = workspace.save_batch(dataset, "乙")
+    monkeypatch.setattr("workbench.storage.image_filename", lambda: "same.png")
+    for batch, color in [(first, "red"), (second, "green")]:
+        workspace.add_photo(
+            Image.new("RGB", (8, 8), color), dataset, batch, sample_id=color,
+            regions=[dict(name="中心", x=0, y=0, w=4, h=4)],
+        )
+    assert {Path(photo["original"]).name for photo in workspace.photos()} == {"same.png"}
+    output = tmp_path / "dataset.zip"
+    workspace.export_zip(output, dataset)
+    with zipfile.ZipFile(output) as exported:
+        names = exported.namelist()
+        assert len(names) == len(set(names))
+        assert len([name for name in names if name.startswith(("originals/", "crops/"))]) == 4
+    imported = workspace.import_zip(output)
+    for photo in workspace.photos(dataset_id=imported):
+        for path in workspace._photo_paths(photo):
+            with Image.open(workspace.path(path)) as image:
+                assert image.getpixel((0, 0)) == Image.new("RGB", (1, 1), photo["sample_id"]).getpixel((0, 0))
 
 
 def test_latest_photo_is_first_even_when_timestamps_match(tmp_path, monkeypatch):
@@ -127,13 +245,13 @@ def test_fast_capture_png_preserves_all_original_and_crop_pixels(tmp_path):
 
 def test_invalid_crop_rolls_back_all_files_and_database(archive):
     workspace, dataset, batch, _, _ = archive
-    before = set((workspace.root / "images").iterdir())
+    before = set((workspace.root / "datasets").rglob("*"))
     with pytest.raises(ValueError):
         workspace.add_photo(
             Image.new("RGB", (120, 80)), dataset, batch, regions=[dict(name="bad", x=115, y=0, w=30, h=20)]
         )
     assert workspace.count_photos() == 1
-    assert set((workspace.root / "images").iterdir()) == before
+    assert set((workspace.root / "datasets").rglob("*")) == before
     assert not list((workspace.root / ".staging").iterdir())
 
 
@@ -180,7 +298,7 @@ def test_full_export_import_preserves_metadata_and_versions(archive, tmp_path):
 
 def test_corrupt_import_is_atomic(archive, tmp_path):
     workspace, dataset, _, _, _ = archive
-    before = set((workspace.root / "images").iterdir())
+    before = set((workspace.root / "datasets").rglob("*"))
     good, bad = tmp_path / "good.zip", tmp_path / "bad.zip"
     workspace.export_zip(good, dataset)
     with zipfile.ZipFile(good) as z, zipfile.ZipFile(bad, "w") as output:
@@ -189,7 +307,7 @@ def test_corrupt_import_is_atomic(archive, tmp_path):
     with pytest.raises(ValueError, match="校验失败"):
         workspace.import_zip(bad)
     assert len(workspace.datasets()) == 1
-    assert set((workspace.root / "images").iterdir()) == before
+    assert set((workspace.root / "datasets").rglob("*")) == before
     assert not list((workspace.root / ".staging").iterdir())
 
 
@@ -249,7 +367,54 @@ def test_clear_trash_removes_children_but_keeps_moved_photos(archive):
     workspace.trash("batch", [other_batch])
     workspace.empty_trash()
     assert workspace.count_photos() == 0
-    assert not list((workspace.root / "images").iterdir())
+    assert not list((workspace.root / "datasets").iterdir())
+
+
+def test_move_transfers_crops_and_rolls_back_the_whole_selection(archive, monkeypatch):
+    workspace, dataset, batch, template, photo_id = archive
+    workspace.reprocess(photo_id, template)
+    old_paths = [workspace.path(path) for path in workspace._photo_paths(workspace.photo(photo_id))]
+    original_name = old_paths[0].name
+    monkeypatch.setattr("workbench.storage.image_filename", lambda: original_name)
+    target_dataset = workspace.save_dataset("新数据集")
+    target_batch = workspace.save_batch(target_dataset, "新批次")
+    existing = workspace.add_photo(
+        Image.new("RGB", (120, 80), "red"), target_dataset, target_batch, regions=template["regions"]
+    )
+    existing_paths = [workspace.path(path) for path in workspace._photo_paths(workspace.photo(existing))]
+    existing_files = {path: path.read_bytes() for path in existing_paths}
+    target = existing_paths[0].parent
+    second = workspace.add_photo(Image.new("RGB", (8, 8)), dataset, batch)
+    cancel = threading.Event()
+    with pytest.raises(Cancelled, match="取消移动"):
+        workspace.move_photos(
+            [photo_id, second], target_dataset, target_batch,
+            cancel=cancel, progress=lambda current, total: cancel.set(),
+        )
+    assert workspace.photo(photo_id)["batch_id"] == batch
+    assert set(target.iterdir()) == set(existing_files)
+
+    with workspace.connect() as db:
+        db.execute(f"""CREATE TRIGGER reject_second_move BEFORE UPDATE OF batch_id ON photos
+            WHEN OLD.id='{second}' BEGIN SELECT RAISE(ABORT, 'move rejected'); END""")
+    with pytest.raises(sqlite3.IntegrityError, match="move rejected"):
+        workspace.move_photos([photo_id, second], target_dataset, target_batch)
+    assert workspace.photo(photo_id)["batch_id"] == batch
+    assert all(path.is_file() for path in old_paths)
+    assert set(target.iterdir()) == set(existing_files)
+
+    with workspace.connect() as db:
+        db.execute("DROP TRIGGER reject_second_move")
+    original_contents = [path.read_bytes() for path in old_paths]
+    workspace.move_photos([photo_id, second], target_dataset, target_batch)
+    moved = workspace.photo(photo_id)
+    moved_paths = [workspace.path(path) for path in workspace._photo_paths(moved)]
+    assert moved["dataset_id"] == target_dataset
+    assert moved["batch_id"] == target_batch
+    assert all(path.parent == target for path in moved_paths)
+    assert [path.read_bytes() for path in moved_paths] == original_contents
+    assert {path: path.read_bytes() for path in existing_files} == existing_files
+    assert not any(path.exists() for path in old_paths)
 
 
 def test_workspace_backup_preserves_trash(archive, tmp_path):
@@ -265,40 +430,71 @@ def test_workspace_backup_preserves_trash(archive, tmp_path):
     assert other.path(other.photo(photo)["original"]).exists()
 
 
-def test_legacy_image_folders_are_flattened_and_archives_remain_importable(archive, tmp_path):
-    workspace, dataset, _, _, photo_id = archive
+@pytest.mark.parametrize("per_photo_folder", [False, True])
+def test_legacy_media_paths_stay_in_place_and_archives_remain_importable(archive, tmp_path, per_photo_folder):
+    workspace, dataset, batch, template, photo_id = archive
     photo = workspace.photo(photo_id)
     history = json.loads(photo["processing"])
-    folder = workspace.root / "images" / photo_id
-    folder.mkdir()
-    old_original = f"images/{photo_id}/{Path(photo['original']).name}"
+    folder = f"images/{photo_id}" if per_photo_folder else "images"
+    workspace.path(folder).mkdir(parents=True)
+    old_original = f"{folder}/{Path(photo['original']).name}"
     workspace.path(photo["original"]).rename(workspace.path(old_original))
     for version in history:
-        (folder / f"v{version['version']}").mkdir()
+        crop_dir = f"{folder}/v{version['version']}" if per_photo_folder else folder
+        workspace.path(crop_dir).mkdir(exist_ok=True)
         for crop in version["crops"]:
-            old_crop = f"images/{photo_id}/v{version['version']}/{Path(crop['path']).name}"
+            old_crop = f"{crop_dir}/{Path(crop['path']).name}"
             workspace.path(crop["path"]).rename(workspace.path(old_crop))
             crop["path"] = old_crop
+    source = workspace.new_recording_path()
+    source.write_bytes(b"legacy video")
+    video = workspace.add_video(source, dataset, batch, duration_ms=1)
+    old_video = f"videos/{video}.mp4"
+    workspace.path(old_video).parent.mkdir()
+    workspace.path(workspace.videos()[0]["original"]).rename(workspace.path(old_video))
     with workspace.connect() as db:
         db.execute("UPDATE photos SET original=?,processing=? WHERE id=?",
                    (old_original, json.dumps(history), photo_id))
-    legacy_zip = tmp_path / "legacy.zip"
-    workspace.export_zip(legacy_zip, dataset)
+        db.execute("UPDATE videos SET original=? WHERE id=?", (old_video, video))
+        db.execute("ALTER TABLE datasets DROP COLUMN storage_folder")
+        db.execute("ALTER TABLE batches DROP COLUMN storage_folder")
+        db.execute("PRAGMA user_version=2")
 
     reopened = Workspace(workspace.root)
-    migrated = reopened.photo(photo_id)
-    assert migrated["original"].startswith("images/")
-    assert Path(migrated["original"]).parent.as_posix() == "images"
-    assert not folder.exists()
-    with Image.open(reopened.path(migrated["original"])) as image:
+    untouched = reopened.photo(photo_id)
+    assert untouched["original"] == old_original
+    assert json.loads(untouched["processing"]) == history
+    assert reopened.videos()[0]["original"] == old_video
+    with Image.open(reopened.path(old_original)) as image:
         assert image.getpixel((0, 0)) == (30, 90, 160)
-    assert all(Path(path).parent.as_posix() == "images" for path in reopened._photo_paths(migrated))
-
+    reopened.reprocess(photo_id, template)
+    new_crop = reopened._photo_paths(reopened.photo(photo_id))[-1]
+    assert new_crop.startswith(f"datasets/番茄表面--{dataset}/第一批--{batch}/")
+    legacy_zip = tmp_path / "legacy.zip"
+    reopened.export_zip(legacy_zip, dataset)
     imported_dataset = reopened.import_zip(legacy_zip)
     imported = reopened.photos(dataset_id=imported_dataset)[0]
-    assert all(Path(path).parent.as_posix() == "images" for path in reopened._photo_paths(imported))
-    assert all(reopened.path(path).is_file() for path in reopened._photo_paths(imported))
-    assert not any(path.is_dir() for path in (reopened.root / "images").iterdir())
+    imported_paths = [reopened.path(path) for path in reopened._photo_paths(imported)]
+    assert all(path.is_file() and path.parent.parent.name.endswith(imported_dataset) for path in imported_paths)
+    assert reopened.path(reopened.videos(dataset_id=imported_dataset)[0]["original"]).read_bytes() == b"legacy video"
+
+    reopened.move_photos([photo_id], imported_dataset, imported["batch_id"])
+    paths = reopened._photo_paths(reopened.photo(photo_id))
+    assert paths[:-1] == reopened._photo_paths(untouched)
+    assert reopened.path(paths[-1]).parent == imported_paths[0].parent
+    assert not reopened.path(new_crop).exists()
+
+    backup = tmp_path / "mixed-backup.zip"
+    reopened.trash("video", [video])
+    reopened.backup(backup)
+    restored = tmp_path / "restored"
+    Workspace.restore_backup(backup, restored)
+    restored_workspace = Workspace(restored)
+    assert restored_workspace._photo_paths(restored_workspace.photo(photo_id)) == paths
+    assert all(restored_workspace.path(path).is_file() for path in paths)
+    restored_workspace.restore("video", video)
+    assert restored_workspace.videos(dataset_id=dataset)[0]["original"] == old_video
+    assert restored_workspace.path(old_video).read_bytes() == b"legacy video"
 
 
 def test_search_literal_and_archived_dataset_write_protection(archive):
@@ -313,13 +509,20 @@ def test_search_literal_and_archived_dataset_write_protection(archive):
 
 
 def test_startup_recovers_orphaned_staging_and_uncommitted_photo(archive):
-    workspace, *_ = archive
+    workspace, _, _, _, photo_id = archive
     (workspace.root / ".staging" / "interrupted").mkdir()
-    (workspace.root / "images" / "orphan").mkdir()
+    (workspace.root / "images" / "orphan").mkdir(parents=True)
     (workspace.root / "images" / "uncommitted.png").write_bytes(b"partial")
+    current = workspace.path(workspace.photo(photo_id)["original"])
+    orphan_photo, orphan_video = current.with_name("orphan.png"), current.with_name("orphan.mp4")
+    orphan_photo.write_bytes(b"partial")
+    orphan_video.write_bytes(b"partial")
     Workspace(workspace.root)
     assert not (workspace.root / "images" / "orphan").exists()
     assert not (workspace.root / "images" / "uncommitted.png").exists()
+    assert not orphan_photo.exists()
+    assert not orphan_video.exists()
+    assert current.is_file()
     assert not list((workspace.root / ".staging").iterdir())
     assert workspace.count_photos() == 1
 

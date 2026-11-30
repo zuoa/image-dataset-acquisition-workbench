@@ -4,6 +4,7 @@ import json
 import sqlite3
 import threading
 import zipfile
+from pathlib import Path
 
 import pytest
 
@@ -64,6 +65,7 @@ def test_parent_deletion_restore_and_empty_trash_include_videos(video_archive):
     workspace.trash("dataset", [dataset])
     workspace.empty_trash()
     assert not path.exists()
+    assert not list((workspace.root / "datasets").iterdir())
     assert not workspace.trash_items()
 
 
@@ -80,7 +82,7 @@ def test_failed_video_commit_returns_file_to_staging(tmp_path):
         workspace.add_video(source, dataset, batch, duration_ms=1000)
     assert source.read_bytes() == b"archive contents"
     assert not workspace.videos()
-    assert not list((workspace.root / "videos").iterdir())
+    assert not list((workspace.root / "datasets").iterdir())
 
 
 def test_video_checksum_failure_rolls_back_import(video_archive, tmp_path):
@@ -116,8 +118,15 @@ def test_existing_schema_and_backups_upgrade_without_losing_photos(tmp_path):
     workspace = Workspace(tmp_path / "legacy")
     dataset = workspace.save_dataset("旧工作区")
     batch = workspace.save_batch(dataset, "批次")
-    workspace.add_photo(Image.new("RGB", (8, 8), "teal"), dataset, batch)
+    photo_id = workspace.add_photo(Image.new("RGB", (8, 8), "teal"), dataset, batch)
+    original = workspace.photo(photo_id)["original"]
+    old_path = f"images/{photo_id}/{Path(original).name}"
+    workspace.path(old_path).parent.mkdir(parents=True)
+    workspace.path(original).rename(workspace.path(old_path))
     with workspace.connect() as db:
+        db.execute("UPDATE photos SET original=? WHERE id=?", (old_path, photo_id))
+        db.execute("ALTER TABLE datasets DROP COLUMN storage_folder")
+        db.execute("ALTER TABLE batches DROP COLUMN storage_folder")
         db.execute("DROP TABLE videos")
         db.execute("PRAGMA user_version=1")
     backup = tmp_path / "legacy.zip"
@@ -126,4 +135,6 @@ def test_existing_schema_and_backups_upgrade_without_losing_photos(tmp_path):
     Workspace.restore_backup(backup, destination)
     restored = Workspace(destination)
     assert restored.count_photos() == 1
+    assert restored.photo(photo_id)["original"] == old_path
+    assert restored.path(old_path).is_file()
     assert restored.videos() == []
