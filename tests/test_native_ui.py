@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 from PIL import Image
 from PySide6.QtCore import QItemSelectionModel, QLockFile, QSettings, Qt
-from PySide6.QtGui import QImage
+from PySide6.QtGui import QColor, QImage
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QListView
 
@@ -121,6 +121,136 @@ def test_native_window_navigation_models_and_background_delivery(qt_app, tmp_pat
         assert isinstance(window.library.view, QListView)
     finally:
         window.close()
+        qt_app.processEvents()
+
+
+def test_camera_rotation_updates_both_previews_and_all_photo_capture_modes(qt_app, tmp_path, monkeypatch):
+    from workbench.mvs import CameraSettings, MvsDevice
+    from workbench.mvs_stream import MvsStream
+    from workbench.storage import Workspace
+    from workbench.ui.library import ChoiceDialog
+
+    workspace = Workspace(tmp_path / "rotation")
+    dataset = workspace.save_dataset("旋转预览")
+    workspace.save_batch(dataset, "第一批")
+    raw_region = dict(name="样本", x=1, y=1, w=3, h=2)
+    template = workspace.save_template(dataset, "原始坐标", 7, 5, [raw_region])
+    lock = QLockFile(str(workspace.root / ".fieldwork.lock"))
+    assert lock.tryLock(100)
+    preferences_path = str(tmp_path / "preferences.ini")
+    preferences = QSettings(preferences_path, QSettings.Format.IniFormat)
+    devices = [MvsDevice("MV-CS050-10UC", serial) for serial in ("1", "2")]
+    preferences.setValue(f"capture/photo_rotation/{devices[0].id().hex()}", "invalid")
+    monkeypatch.setattr(MvsStream, "refresh", lambda _: None)
+    window = MainWindow(workspace, preferences, tmp_path, lock)
+    pane = window.capture
+    image = QImage(7, 5, QImage.Format.Format_RGB888)
+    image.fill(QColor("black"))
+    image.setPixelColor(1, 1, QColor("red"))
+
+    def install_cameras(pane):
+        stream = pane.camera.mvs
+        stream.devices = devices
+        monkeypatch.setattr(pane.camera.media, "videoInputs", lambda: [])
+        monkeypatch.setattr(stream.backend, "open", lambda _: None)
+        monkeypatch.setattr(
+            stream.backend, "read", lambda _: ((image, time.monotonic()), CameraSettings(), "")
+        )
+        pane.refresh_devices()
+
+    def connect(pane, index):
+        pane.device_combo.setCurrentIndex(index)
+        pane.connect_camera()
+        pump(qt_app, lambda: pane.camera.active and not pane.camera.latest.isNull())
+
+    try:
+        assert not pane.photo_rotation.isEnabled()
+        window.open_capture(dataset)
+        install_cameras(pane)
+        connect(pane, 0)
+        assert pane.photo_rotation.currentData() == 0
+        pane.template_combo.setCurrentIndex(1)
+        assert pane.canvas.regions == [raw_region]
+
+        rotation = pane.photo_rotation
+        rotation.setCurrentIndex(rotation.findData(90))
+        assert pane.canvas.source_size.toTuple() == (5, 7)
+        assert pane.canvas.image.pixelColor(3, 1) == QColor("red")
+        assert pane.canvas.regions == [dict(name="样本", x=2, y=1, w=2, h=3)]
+        assert pane.template["id"] == template["id"]
+        pane.mode_combo.setCurrentIndex(1)
+        rotation.setCurrentIndex(rotation.findData(270))
+        assert pane.canvas.image.pixelColor(1, 5) == QColor("red")
+        assert not pane.canvas.show_regions
+        rotation.setCurrentIndex(rotation.findData(90))
+        pane.mode_combo.setCurrentIndex(0)
+
+        pane.request_capture()
+        pump(qt_app, lambda: not window.runner.busy)
+        assert workspace.count_photos() == 1
+        pane.countdown.setValue(1)
+        pane.request_capture()
+        assert pane.countdown_timer.isActive()
+        pump(qt_app, lambda: workspace.count_photos() == 2 and not window.runner.busy)
+        pane.interval.setValue(1)
+        pane.toggle_interval()
+        pump(qt_app, lambda: pane.interval_shots == 1)
+        pump(qt_app, lambda: pane.interval_shots == 2)
+        pane.stop_interval()
+
+        photos = workspace.photos()
+        assert len(photos) == 4
+        for photo in photos:
+            assert json.loads(photo["metadata"])["rotation_degrees"] == 90
+            with Image.open(workspace.path(photo["original"])) as original:
+                assert original.size == (5, 7)
+                assert original.getpixel((3, 1)) == (255, 0, 0)
+            crop = json.loads(photo["processing"])[0]["crops"][0]
+            assert crop["region"] == pane.canvas.regions[0]
+            with Image.open(workspace.path(crop["path"])) as saved_crop:
+                assert saved_crop.getpixel((1, 0)) == (255, 0, 0)
+
+        rotation.setCurrentIndex(rotation.findData(180))
+        pane.device_combo.setCurrentIndex(1)
+        assert rotation.currentData() == 180
+        connect(pane, 1)
+        assert rotation.currentData() == 0
+        assert pane.canvas.image.pixelColor(1, 1) == QColor("red")
+        rotation.setCurrentIndex(rotation.findData(270))
+        assert pane.canvas.image.pixelColor(1, 5) == QColor("red")
+        pane.disconnect_camera()
+        assert not rotation.isEnabled()
+        connect(pane, 0)
+        assert rotation.currentData() == 180
+        assert pane.canvas.image.pixelColor(5, 3) == QColor("red")
+
+        window.open_library(dataset)
+        window.library.view.selectAll()
+        assert len(window.library.selected()) == 4
+        monkeypatch.setattr(ChoiceDialog, "exec", lambda self: True)
+        window.library.reprocess_selected()
+        pump(qt_app, lambda: not window.runner.busy)
+        for photo in workspace.photos():
+            captured, reprocessed = json.loads(photo["processing"])
+            assert reprocessed["crops"][0]["region"] == captured["crops"][0]["region"]
+    finally:
+        pane.stop_interval()
+        pump(qt_app, lambda: not window.runner.busy)
+        window.close()
+        qt_app.processEvents()
+
+    preferences.sync()
+    assert lock.tryLock(100)
+    restarted = MainWindow(workspace, QSettings(preferences_path, QSettings.Format.IniFormat), tmp_path, lock)
+    try:
+        pane = restarted.capture
+        install_cameras(pane)
+        for index, degrees, red_pixel in ((0, 180, (5, 3)), (1, 270, (1, 5))):
+            connect(pane, index)
+            assert pane.photo_rotation.currentData() == degrees
+            assert pane.canvas.image.pixelColor(*red_pixel) == QColor("red")
+    finally:
+        restarted.close()
         qt_app.processEvents()
 
 

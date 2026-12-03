@@ -32,7 +32,7 @@ from qfluentwidgets import (
     FluentIcon as FIF,
 )
 
-from ..storage import Cancelled, photo_preview
+from ..storage import Cancelled, photo_preview, template_regions_for_photo
 from ..timeutils import display_now, format_datetime
 from .canvas import ImageCanvas
 from .common import (
@@ -810,8 +810,14 @@ class LibraryPage(QWidget):
         )
         if dialog.exec():
             dataset, batch = destinations[dialog.combo.currentIndex()]
-            self.app.workspace.move_photos([p["id"] for p in photos], dataset["id"], batch["id"])
-            self.app.refresh()
+            photo_ids = [photo["id"] for photo in photos]
+
+            def run(cancel, progress):
+                self.app.workspace.move_photos(
+                    photo_ids, dataset["id"], batch["id"], cancel=cancel, progress=progress
+                )
+
+            self.app.start_task("正在移动图片…", run, lambda _: self.app.refresh())
 
     def delete_selected(self):
         items = self.require_selection()
@@ -840,7 +846,10 @@ class LibraryPage(QWidget):
         )
         if dialog.exec():
             template = templates[dialog.combo.currentIndex()]
-            if any((p["width"], p["height"]) != (template["width"], template["height"]) for p in photos):
+            try:
+                for photo in photos:
+                    template_regions_for_photo(photo, template)
+            except ValueError:
                 self.app.notify("所选图片尺寸与模板不一致，请分别选择匹配尺寸的图片", error=True)
                 return
 

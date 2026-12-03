@@ -8,8 +8,8 @@ from math import isfinite
 from pathlib import Path
 
 from PIL import Image
-from PySide6.QtCore import QSettings, QSignalBlocker, Qt, QTimer
-from PySide6.QtGui import QImage
+from PySide6.QtCore import QSettings, QSignalBlocker, QSize, Qt, QTimer
+from PySide6.QtGui import QImage, QTransform
 from PySide6.QtMultimedia import QCamera
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QListWidget, QSplitter, QVBoxLayout, QWidget
 from qfluentwidgets import (
@@ -29,6 +29,7 @@ from qfluentwidgets import (
 
 from ..camera import CameraController
 from ..mvs import DOWNLOAD_URL, MvsDevice, SettingsChange
+from ..photo_geometry import PHOTO_ROTATION_ANGLES, rotate_regions, rotated_size
 from ..timeutils import display_now
 from .canvas import ImageCanvas
 from .common import (
@@ -84,6 +85,9 @@ class CapturePage(QWidget):
         self.app = app
         self.setObjectName("capture")
         self.camera = CameraController(self)
+        self._preview_rotation = 0
+        self._preview_image = QImage()
+        self._preview_size = self._preview_image.size()
         self.template = None
         self.templates = []
         self.datasets = []
@@ -320,6 +324,15 @@ class CapturePage(QWidget):
         self.format_combo.activated.connect(self._format_selected)
         box.addWidget(self.format_combo)
 
+        box.addWidget(muted("旋转角度"))
+        self.photo_rotation = ComboBox()
+        self.photo_rotation.setAccessibleName("相机旋转角度")
+        self.photo_rotation.setAccessibleDescription("应用于当前相机的实时预览和拍照保存")
+        for degrees, label in ((0, "不旋转"), (90, "顺时针 90°"), (180, "180°"), (270, "顺时针 270°")):
+            self.photo_rotation.addItem(label, userData=degrees)
+        self.photo_rotation.currentIndexChanged.connect(self._save_photo_rotation)
+        box.addWidget(self.photo_rotation)
+
         self.exposure_auto = SwitchButton("自动曝光")
         self.exposure_auto.setOnText("自动曝光")
         self.exposure_auto.setOffText("手动曝光")
@@ -490,7 +503,7 @@ class CapturePage(QWidget):
         splitter.setStretchFactor(0, 1)
         splitter.setSizes([860, 336])
 
-        self.camera.preview.connect(self.canvas.set_image)
+        self.camera.preview.connect(self._show_preview)
         self.camera.status.connect(self.camera_status)
         self.camera.connected.connect(self.camera_connected)
         self.camera.devices_changed.connect(self._populate_devices)
@@ -855,7 +868,7 @@ class CapturePage(QWidget):
     def disconnect_camera(self):
         self.stop_interval()
         self.camera.stop()
-        self.canvas.set_image(QImage())
+        self._show_preview(QImage())
         self._applying_settings = False
         self._active_device_index = -1
         self.stream_status.set_status("已断开设备", "neutral", dot=True)
@@ -877,7 +890,35 @@ class CapturePage(QWidget):
             parts.append("照蛋")
         if self.format_combo.currentText():
             parts.append(self.format_combo.currentText().split("·")[0].strip())
+        if self._preview_rotation:
+            parts.append(f"旋转 {self._preview_rotation}°")
         self.camera_options.set_summary(" · ".join(parts))
+
+    def _sync_photo_rotation(self, active):
+        device_id = self.camera.device_id if active else None
+        self.photo_rotation.setEnabled(bool(device_id))
+        if not device_id:
+            return
+
+        value = self.app.preferences.value(f"capture/photo_rotation/{device_id.hex()}", "0", type=str)
+        try:
+            degrees = int(value)
+        except (TypeError, ValueError):
+            degrees = 0
+        if degrees not in PHOTO_ROTATION_ANGLES:
+            degrees = 0
+        with QSignalBlocker(self.photo_rotation):
+            self.photo_rotation.setCurrentIndex(self.photo_rotation.findData(degrees))
+        self._set_preview_rotation(degrees)
+
+    def _save_photo_rotation(self, *_):
+        device_id = self.camera.device_id
+        degrees = self.photo_rotation.currentData()
+        if not self.camera.active or not device_id or degrees not in PHOTO_ROTATION_ANGLES:
+            return
+        self.app.preferences.setValue(f"capture/photo_rotation/{device_id.hex()}", degrees)
+        self._set_preview_rotation(degrees)
+        self._update_camera_summary()
 
     def _update_candling_hint(self):
         if not self.camera.mvs.active or self.camera.mvs.device is None:
@@ -897,6 +938,7 @@ class CapturePage(QWidget):
             self.candling_preset_hint.setText("尚未保存本机预设")
 
     def camera_connected(self, active):
+        self._sync_photo_rotation(active)
         self.shoot.setEnabled(active and not self.app.runner.busy)
         self.interval_button.setEnabled(active)
         camera = self.camera.camera
@@ -1171,12 +1213,42 @@ class CapturePage(QWidget):
             ):
                 camera.setFocusDistance(self.focus_distance.value())
 
+    def _show_preview(self, image, source_size=None):
+        self._preview_image = image
+        self._preview_size = image.size() if source_size is None else source_size
+        self._render_preview()
+
+    def _render_preview(self):
+        image = self._preview_image
+        if self._preview_rotation and not image.isNull():
+            image = image.transformed(QTransform().rotate(self._preview_rotation))
+        size = rotated_size(*self._preview_size.toTuple(), self._preview_rotation)
+        self.canvas.set_image(image, QSize(*size))
+
+    def _set_preview_rotation(self, degrees):
+        if degrees == self._preview_rotation:
+            return
+        regions = rotate_regions(
+            self.canvas.regions, *self.canvas.source_size.toTuple(), (degrees - self._preview_rotation) % 360
+        )
+        self._preview_rotation = degrees
+        # The camera resolution is stable. Remap regions instead of clearing their template.
+        with QSignalBlocker(self.canvas):
+            self._render_preview()
+        self.dimensions_changed(*self.canvas.source_size.toTuple())
+        self.canvas.set_regions(regions)
+        self.canvas.reset_view()
+
+    def _camera_regions(self, regions):
+        return rotate_regions(regions, *self.canvas.source_size.toTuple(), (-self._preview_rotation) % 360)
+
     def dimensions_changed(self, width, height):
         if width:
             self.image_size.set_status(f"{width} × {height}", "info", dot=False)
         else:
             self.image_size.set_status("— × —", "neutral", dot=False)
-        if self.template and (width, height) != (self.template["width"], self.template["height"]):
+        source_size = self._preview_size.toTuple()
+        if self.template and source_size != (self.template["width"], self.template["height"]):
             self.template = None
             self.template_status.setText("分辨率已变化，请重新选择模板或标定热区")
             self.template_combo.blockSignals(True)
@@ -1198,7 +1270,7 @@ class CapturePage(QWidget):
         self.delete_region_button.setEnabled(has_selection)
 
     def regions_changed(self, regions):
-        if self.template and regions != self.template["regions"]:
+        if self.template and self._camera_regions(regions) != self.template["regions"]:
             self.template = None
         with QSignalBlocker(self.region_list):
             self.region_list.clear()
@@ -1254,9 +1326,11 @@ class CapturePage(QWidget):
             {"name": self.template["name"] if self.template else "采集热区"},
         )
         if dialog.exec():
-            size = self.canvas.source_size
             self.template = self.app.workspace.save_template(
-                self.dataset_id(), dialog.values()["name"], size.width(), size.height(), self.canvas.regions
+                self.dataset_id(),
+                dialog.values()["name"],
+                *self._preview_size.toTuple(),
+                self._camera_regions(self.canvas.regions),
             )
             self._dataset_changed(preserve=True)
             self.app.notify("模板已保存；同名模板自动创建新版本")
@@ -1268,12 +1342,14 @@ class CapturePage(QWidget):
             return
         template = self.templates[index - 1]
         image = self.canvas.image
-        if image.isNull() or self.canvas.source_size.toTuple() != (template["width"], template["height"]):
+        if image.isNull() or self._preview_size.toTuple() != (template["width"], template["height"]):
             self.app.notify("请连接相机并使用与模板一致的图像分辨率", error=True)
             self.template_combo.setCurrentIndex(0)
             return
         self.template = template
-        self.canvas.set_regions(template["regions"])
+        self.canvas.set_regions(
+            rotate_regions(template["regions"], template["width"], template["height"], self._preview_rotation)
+        )
 
     def _draw_mode(self, enabled):
         self.canvas.draw_mode = enabled
@@ -1372,9 +1448,10 @@ class CapturePage(QWidget):
                 note=self.note.toPlainText(),
                 custom=custom,
                 camera=self.camera.metadata(),
-                regions=[dict(r) for r in self.canvas.regions],
+                regions=self._camera_regions(self.canvas.regions),
                 template=self.template,
                 png_compress_level=1,
+                rotation_degrees=self._preview_rotation,
             )
             dataset_id, batch_id = self.dataset_id(), self.batch_id()
 
