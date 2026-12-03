@@ -205,7 +205,7 @@ class SettingsPage(QWidget):
 
         card, cl = panel(
             "海康 MVS SDK",
-            "连接海康 MV-CS016-10UM 工业相机时需要；仅使用普通 USB 摄像头无需安装。",
+            "连接海康 MV- 系列 USB3 工业相机时需要；仅使用普通 USB 摄像头无需安装。",
             icon=FIF.CAMERA,
         )
         status_row = QHBoxLayout()

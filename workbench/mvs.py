@@ -13,14 +13,31 @@ from pathlib import Path
 
 from PySide6.QtGui import QImage
 
-MODEL = "MV-CS016-10UM"
-WIDTH, HEIGHT = 1440, 1080
+MODEL_PREFIX = "MV-"
 VIDEO_FPS = 30
 USB_DEVICE = 4  # MV_USB_DEVICE
 MONO8 = 0x01080001  # PixelType_Gvsp_Mono8
+BAYER_GR8 = 0x01080008  # PixelType_Gvsp_BayerGR8
+BAYER_RG8 = 0x01080009  # PixelType_Gvsp_BayerRG8
+BAYER_GB8 = 0x0108000A  # PixelType_Gvsp_BayerGB8
+BAYER_BG8 = 0x0108000B  # PixelType_Gvsp_BayerBG8
+RGB8_PACKED = 0x02180014  # PixelType_Gvsp_RGB8_Packed
+BGR8_PACKED = 0x02180015  # PixelType_Gvsp_BGR8_Packed
+PREFERRED_PIXEL_FORMATS = (
+    RGB8_PACKED,
+    BGR8_PACKED,
+    BAYER_RG8,
+    BAYER_GB8,
+    BAYER_GR8,
+    BAYER_BG8,
+    MONO8,
+)
 NO_DATA = 0x80000007  # MV_E_NODATA
 USB_DRIVER_ERROR = 0x80000305  # MV_E_USB_DRIVER
 DOWNLOAD_URL = "https://www.hikrobotics.com/cn/machinevision/service/download/"
+# The macOS header combines -1 with unsigned custom pixel values.
+# Clang uses an 8-byte enum for that range. The Windows enum is 4 bytes.
+PIXEL_TYPE = C.c_uint64 if sys.platform == "darwin" else C.c_uint32
 
 _custom_library_path = ""
 
@@ -114,9 +131,7 @@ class FrameInfo(C.Structure):
     _fields_ = [
         ("width", C.c_uint16),
         ("height", C.c_uint16),
-        # The macOS header combines -1 with unsigned custom pixel values.
-        # Clang uses an 8-byte enum for that range. The Windows enum is 4 bytes.
-        ("pixel_type", C.c_uint64 if sys.platform == "darwin" else C.c_uint32),
+        ("pixel_type", PIXEL_TYPE),
         ("frame_number", C.c_uint32),
         ("device_timestamp", C.c_uint32 * 2),
         ("reserved_0", C.c_uint32),
@@ -159,6 +174,46 @@ class FloatValue(C.Structure):
         ("current", C.c_float),
         ("maximum", C.c_float),
         ("minimum", C.c_float),
+        ("reserved", C.c_uint32 * 4),
+    ]
+
+
+class IntValueEx(C.Structure):
+    _fields_ = [
+        ("current", C.c_int64),
+        ("maximum", C.c_int64),
+        ("minimum", C.c_int64),
+        ("increment", C.c_int64),
+        ("reserved", C.c_uint32 * 16),
+    ]
+
+
+class PixelConvertParamEx(C.Structure):
+    _fields_ = [
+        ("width", C.c_uint32),
+        ("height", C.c_uint32),
+        ("src_pixel_type", PIXEL_TYPE),
+        ("src_data", C.c_void_p),
+        ("src_data_len", C.c_uint32),
+        ("dst_pixel_type", PIXEL_TYPE),
+        ("dst_buffer", C.c_void_p),
+        ("dst_len", C.c_uint32),
+        ("dst_buffer_size", C.c_uint32),
+        ("reserved", C.c_uint32 * 4),
+    ]
+
+
+class PixelConvertParam(C.Structure):
+    _fields_ = [
+        ("width", C.c_uint16),
+        ("height", C.c_uint16),
+        ("src_pixel_type", PIXEL_TYPE),
+        ("src_data", C.c_void_p),
+        ("src_data_len", C.c_uint32),
+        ("dst_pixel_type", PIXEL_TYPE),
+        ("dst_buffer", C.c_void_p),
+        ("dst_len", C.c_uint32),
+        ("dst_buffer_size", C.c_uint32),
         ("reserved", C.c_uint32 * 4),
     ]
 
@@ -267,7 +322,9 @@ class MvsSdk:
             "StopGrabbing": (handle,),
             "GetImageBuffer": (handle, ptr(FrameOut), uint),
             "FreeImageBuffer": (handle, ptr(FrameOut)),
+            "SetEnumValue": (handle, key, uint),
             "SetEnumValueByString": (handle, key, key),
+            "GetIntValueEx": (handle, key, ptr(IntValueEx)),
             "SetIntValueEx": (handle, key, C.c_int64),
             "GetFloatValue": (handle, key, ptr(FloatValue)),
             "SetFloatValue": (handle, key, C.c_float),
@@ -279,6 +336,14 @@ class MvsSdk:
             function.argtypes = args
             function.restype = C.c_int
             setattr(self, name, function)
+        self.ConvertPixelTypeEx = getattr(self.lib, "MV_CC_ConvertPixelTypeEx", None)
+        if self.ConvertPixelTypeEx is not None:
+            self.ConvertPixelTypeEx.argtypes = (handle, ptr(PixelConvertParamEx))
+            self.ConvertPixelTypeEx.restype = C.c_int
+        self.ConvertPixelType = getattr(self.lib, "MV_CC_ConvertPixelType", None)
+        if self.ConvertPixelType is not None:
+            self.ConvertPixelType.argtypes = (handle, ptr(PixelConvertParam))
+            self.ConvertPixelType.restype = C.c_int
         self.is_connected = self.lib.MV_CC_IsDeviceConnected
         self.is_connected.argtypes = (handle,)
         self.is_connected.restype = C.c_bool
@@ -302,21 +367,48 @@ class MvsSdk:
                 continue
             model = entry.usb.model.decode("utf-8", errors="replace").strip()
             serial = (entry.usb.serial or entry.usb.guid).decode("utf-8", errors="replace").strip()
-            if model in (MODEL, MODEL + " V5") and serial:
+            if model.upper().startswith(MODEL_PREFIX) and serial:
                 yield MvsDevice(model, serial), address
 
 
-def mono_image(frame):
+def pixel_format_label(image):
+    fmt = image.format()
+    if fmt == QImage.Format.Format_Grayscale8:
+        return "Mono8"
+    if fmt == QImage.Format.Format_BGR888:
+        return "BGR8"
+    return "RGB8"
+
+
+def _frame_dimensions(info):
+    width = info.extended_width or info.width
+    height = info.extended_height or info.height
+    length = info.extended_length or info.length
+    return width, height, length
+
+
+def frame_image(frame, converter=None):
     info = frame.info
-    if (
-        info.pixel_type != MONO8
-        or (info.width, info.height) != (WIDTH, HEIGHT)
-        or info.length < WIDTH * HEIGHT
-        or not frame.data
-    ):
-        raise MvsError("海康相机返回的画面不符合全幅 Mono8 格式，请检查相机配置")
-    pixels = (C.c_ubyte * (WIDTH * HEIGHT)).from_address(frame.data)
-    return QImage(memoryview(pixels), WIDTH, HEIGHT, WIDTH, QImage.Format.Format_Grayscale8).copy()
+    width, height, length = _frame_dimensions(info)
+    if width <= 0 or height <= 0 or not frame.data:
+        raise MvsError("海康相机返回的画面数据无效，请检查相机配置")
+    pixel_type = info.pixel_type & 0xFFFFFFFF
+    if pixel_type == MONO8:
+        expected = width * height
+        if length < expected:
+            raise MvsError("海康相机返回的 Mono8 画面数据不完整，请检查相机配置")
+        pixels = (C.c_ubyte * expected).from_address(frame.data)
+        return QImage(memoryview(pixels), width, height, width, QImage.Format.Format_Grayscale8).copy()
+    if pixel_type in (RGB8_PACKED, BGR8_PACKED):
+        expected = width * height * 3
+        if length < expected:
+            raise MvsError("海康相机返回的彩色画面数据不完整，请检查相机配置")
+        pixels = (C.c_ubyte * expected).from_address(frame.data)
+        fmt = QImage.Format.Format_RGB888 if pixel_type == RGB8_PACKED else QImage.Format.Format_BGR888
+        return QImage(memoryview(pixels), width, height, width * 3, fmt).copy()
+    if converter is not None:
+        return converter(frame, width, height, length)
+    raise MvsError(f"海康相机返回的像素格式（0x{pixel_type:08X}）暂不支持，请检查相机配置")
 
 
 class MvsCamera:
@@ -330,6 +422,7 @@ class MvsCamera:
         self.settings = CameraSettings()
         self._manual_gain = False
         self._normal_settings = None
+        self._convert_buffer = None
 
     def _initialize(self):
         sdk = MvsSdk()
@@ -366,11 +459,10 @@ class MvsCamera:
             for node, value in (
                 (b"TriggerMode", b"Off"),
                 (b"AcquisitionMode", b"Continuous"),
-                (b"PixelFormat", b"Mono8"),
             ):
                 _check(sdk.SetEnumValueByString(handle, node, value), f"无法设置海康相机 {node.decode()}")
-            for node, value in ((b"OffsetX", 0), (b"OffsetY", 0), (b"Width", WIDTH), (b"Height", HEIGHT)):
-                _check(sdk.SetIntValueEx(handle, node, value), f"无法设置海康相机 {node.decode()}")
+            self._configure_pixel_format()
+            self._configure_full_frame()
             self._limit_frame_rate()
             _check(
                 sdk.SetEnumValueByString(handle, b"ExposureAuto", b"Off"),
@@ -382,6 +474,75 @@ class MvsCamera:
         except Exception:
             self.close()
             raise
+
+    def _configure_pixel_format(self):
+        for pixel_type in PREFERRED_PIXEL_FORMATS:
+            if not self.sdk.SetEnumValue(self.handle, b"PixelFormat", pixel_type):
+                return
+
+    def _max_dimension(self, max_node, node):
+        value = IntValueEx()
+        if not self.sdk.GetIntValueEx(self.handle, max_node, C.byref(value)) and value.current > 0:
+            return value.current
+        value = IntValueEx()
+        if not self.sdk.GetIntValueEx(self.handle, node, C.byref(value)) and value.maximum > 0:
+            return value.maximum
+        return 0
+
+    def _configure_full_frame(self):
+        for node in (b"OffsetX", b"OffsetY"):
+            if self._writable(node):
+                _check(self.sdk.SetIntValueEx(self.handle, node, 0), f"无法设置海康相机 {node.decode()}")
+        for max_node, node in ((b"WidthMax", b"Width"), (b"HeightMax", b"Height")):
+            size = self._max_dimension(max_node, node)
+            if size and self._writable(node):
+                _check(self.sdk.SetIntValueEx(self.handle, node, size), f"无法设置海康相机 {node.decode()}")
+
+    def _convert_to_rgb8(self, frame, width, height, length):
+        expected = width * height * 3
+        if self._convert_buffer is None or len(self._convert_buffer) < expected:
+            self._convert_buffer = (C.c_ubyte * expected)()
+        if self.sdk.ConvertPixelTypeEx is not None:
+            param = PixelConvertParamEx(
+                width=width,
+                height=height,
+                src_pixel_type=frame.info.pixel_type,
+                src_data=frame.data,
+                src_data_len=length,
+                dst_pixel_type=RGB8_PACKED,
+                dst_buffer=C.addressof(self._convert_buffer),
+                dst_buffer_size=expected,
+            )
+            _check(
+                self.sdk.ConvertPixelTypeEx(self.handle, C.byref(param)),
+                "海康相机画面像素格式转换失败，请检查相机配置",
+            )
+        elif self.sdk.ConvertPixelType is not None and width <= 0xFFFF and height <= 0xFFFF:
+            param = PixelConvertParam(
+                width=width,
+                height=height,
+                src_pixel_type=frame.info.pixel_type,
+                src_data=frame.data,
+                src_data_len=length,
+                dst_pixel_type=RGB8_PACKED,
+                dst_buffer=C.addressof(self._convert_buffer),
+                dst_buffer_size=expected,
+            )
+            _check(
+                self.sdk.ConvertPixelType(self.handle, C.byref(param)),
+                "海康相机画面像素格式转换失败，请检查相机配置",
+            )
+        else:
+            raise MvsError(
+                f"海康相机返回的像素格式（0x{frame.info.pixel_type & 0xFFFFFFFF:08X}）暂不支持，请检查相机配置"
+            )
+        return QImage(
+            memoryview(self._convert_buffer)[:expected],
+            width,
+            height,
+            width * 3,
+            QImage.Format.Format_RGB888,
+        ).copy()
 
     def _start_grabbing(self):
         _check(self.sdk.StartGrabbing(self.handle), "海康相机启动取流失败")
@@ -480,7 +641,7 @@ class MvsCamera:
             return None, self.settings, error
         _check(code, "海康相机取流失败，请检查 USB 连接")
         try:
-            image = mono_image(frame)
+            image = frame_image(frame, self._convert_to_rgb8)
         finally:
             _check(self.sdk.FreeImageBuffer(self.handle, C.byref(frame)), "无法释放海康图像缓冲区")
         return (image, time.monotonic()), self.settings, error
@@ -507,4 +668,5 @@ class MvsCamera:
         self.opened = self.grabbing = False
         self.settings = CameraSettings()
         self._normal_settings = None
+        self._convert_buffer = None
         self.sdk = None

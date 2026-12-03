@@ -30,7 +30,7 @@ from PySide6.QtMultimedia import (
 )
 
 from .jobs import Job
-from .mvs import HEIGHT, VIDEO_FPS, WIDTH, MvsDevice
+from .mvs import VIDEO_FPS, MvsDevice
 from .mvs_stream import MvsStream
 
 PREVIEW_SIZE = QSize(1280, 720)
@@ -132,7 +132,10 @@ class CameraController(QObject):
     def format_labels(self, index):
         devices = self.devices()
         if 0 <= index < len(devices) and isinstance(devices[index], MvsDevice):
-            return [f"{WIDTH} × {HEIGHT} · Mono8"]
+            if self.mvs.active and self.mvs.device == devices[index] and self.mvs.frame_size[0] > 0:
+                width, height = self.mvs.frame_size
+                return [f"{width} × {height} · {self.mvs.pixel_format}"]
+            return ["全幅 · 自动识别"]
         return [
             f"{fmt.resolution().width()} × {fmt.resolution().height()} · {fmt.maxFrameRate():g} fps · "
             f"{fmt.pixelFormat().name.removeprefix('Format_')}"
@@ -346,13 +349,15 @@ class CameraController(QObject):
         if self.mvs.active:
             settings = self.mvs.settings
             exposure = settings.exposure.value
+            width = self.latest.width() or self.mvs.frame_size[0]
+            height = self.latest.height() or self.mvs.frame_size[1]
             metadata = dict(
                 device=self.mvs.device.model,
                 device_id=self.device_id.hex(),
-                width=WIDTH,
-                height=HEIGHT,
+                width=width,
+                height=height,
                 exposure_time=exposure / 1_000_000 if exposure is not None else None,
-                pixel_format="Mono8",
+                pixel_format=self.mvs.pixel_format or "Mono8",
             )
             if settings.gain.value is not None:
                 metadata["gain_db"] = settings.gain.value

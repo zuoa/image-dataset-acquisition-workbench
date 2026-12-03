@@ -28,7 +28,7 @@ from qfluentwidgets import (
 )
 
 from ..camera import CameraController
-from ..mvs import DOWNLOAD_URL, SettingsChange
+from ..mvs import DOWNLOAD_URL, MvsDevice, SettingsChange
 from ..timeutils import display_now
 from .canvas import ImageCanvas
 from .common import (
@@ -935,6 +935,10 @@ class CapturePage(QWidget):
         )
         self.focus_distance.setEnabled(bool(support & QCamera.Feature.FocusDistance))
         self.connect_button.setText("重新连接" if active else "连接相机")
+        idx = self.device_combo.currentIndex()
+        devices = self.camera.devices()
+        if 0 <= idx < len(devices) and isinstance(devices[idx], MvsDevice):
+            self.refresh_formats()
         if active:
             self.stream_status.set_status("已连接 · " + self.camera.device_name, "success", dot=True)
         if active and camera:

@@ -171,9 +171,13 @@ def test_mvs_missing_library_leaves_native_inputs_available(qt_app, monkeypatch,
         controller.shutdown()
 
 
-def test_mvs_usb_devices_have_serial_based_ids():
-    records = [mvs.UsbDeviceEntry() for _ in range(3)]
-    for record, model, serial in zip(records, (mvs.MODEL, mvs.MODEL, "Different"), ("B", "A", "C")):
+def test_mvs_usb_devices_match_mv_prefix_with_serial_based_ids():
+    records = [mvs.UsbDeviceEntry() for _ in range(4)]
+    for record, model, serial in zip(
+        records,
+        ("MV-CS016-10UM", "MV-CS050-10UC", "mv-ca023-10um", "Different"),
+        ("B", "A", "D", "C"),
+    ):
         record.transport = mvs.USB_DEVICE
         record.usb.model = model.encode()
         record.usb.serial = serial.encode()
@@ -189,33 +193,142 @@ def test_mvs_usb_devices_have_serial_based_ids():
     sdk = mvs.MvsSdk.__new__(mvs.MvsSdk)
     sdk.EnumDevices = enum_devices
     found = [device for device, _ in sdk.devices()]
-    assert [device.id() for device in found] == [b"mvs:usb:B", b"mvs:usb:A"]
-    assert len({device.description() for device in found}) == 2
+    assert [device.id() for device in found] == [b"mvs:usb:B", b"mvs:usb:A", b"mvs:usb:D"]
+    assert [device.model for device in found] == ["MV-CS016-10UM", "MV-CS050-10UC", "mv-ca023-10um"]
+    assert len({device.description() for device in found}) == 3
 
 
-def test_mvs_mono8_snapshot_owns_the_sdk_pixels():
-    pixels = (ctypes.c_ubyte * (mvs.WIDTH * mvs.HEIGHT))()
+def test_mvs_frame_image_supports_mono8_rgb8_and_bgr8():
+    width, height = 16, 12
+    pixels = (ctypes.c_ubyte * (width * height))()
     pixels[13] = 192
-    pixels[mvs.WIDTH + 4] = 42
+    pixels[width + 4] = 42
     frame = mvs.FrameOut()
     frame.data = ctypes.addressof(pixels)
-    frame.info.width = mvs.WIDTH
-    frame.info.height = mvs.HEIGHT
+    frame.info.width = width
+    frame.info.height = height
     frame.info.pixel_type = mvs.MONO8
     frame.info.length = len(pixels)
 
-    image = mvs.mono_image(frame)
+    image = mvs.frame_image(frame)
     pixels[13] = 0
-    assert image.size().toTuple() == (1440, 1080)
+    assert image.size().toTuple() == (width, height)
     assert image.pixelColor(13, 0).getRgb() == (192, 192, 192, 255)
     assert image.pixelColor(4, 1).getRgb() == (42, 42, 42, 255)
     frame.info.length -= 1
     with pytest.raises(mvs.MvsError, match="Mono8"):
-        mvs.mono_image(frame)
+        mvs.frame_image(frame)
+
+    rgb = (ctypes.c_ubyte * (width * height * 3))()
+    rgb[0], rgb[1], rgb[2] = 10, 120, 240
+    frame.data = ctypes.addressof(rgb)
+    frame.info.pixel_type = mvs.RGB8_PACKED
+    frame.info.length = len(rgb)
+    color_image = mvs.frame_image(frame)
+    rgb[0] = 0
+    assert color_image.size().toTuple() == (width, height)
+    assert color_image.pixelColor(0, 0).getRgb() == (10, 120, 240, 255)
+    assert mvs.pixel_format_label(color_image) == "RGB8"
+
+    bgr = (ctypes.c_ubyte * (width * height * 3))()
+    bgr[0], bgr[1], bgr[2] = 240, 120, 10
+    frame.data = ctypes.addressof(bgr)
+    frame.info.pixel_type = mvs.BGR8_PACKED
+    frame.info.length = len(bgr)
+    bgr_image = mvs.frame_image(frame)
+    assert bgr_image.pixelColor(0, 0).getRgb() == (10, 120, 240, 255)
+    assert mvs.pixel_format_label(bgr_image) == "BGR8"
+
+
+def test_mvs_color_bayer_camera_converts_to_rgb8_and_sets_full_frame(monkeypatch):
+    device = mvs.MvsDevice("MV-CS050-10UC", "SN50")
+    sdk = Mock()
+    for name in (
+        "Initialize",
+        "CreateHandle",
+        "OpenDevice",
+        "CloseDevice",
+        "DestroyHandle",
+        "Finalize",
+        "SetEnumValueByString",
+        "SetIntValueEx",
+        "StartGrabbing",
+        "StopGrabbing",
+        "FreeImageBuffer",
+    ):
+        getattr(sdk, name).return_value = 0
+    sdk.devices.return_value = [(device, 1)]
+    sdk.is_connected.return_value = True
+    sdk.SetBoolValue.return_value = 1
+
+    # Simulate a color camera that supports BayerRG8 (not direct RGB8) and 2448x2048 max resolution.
+    sdk.SetEnumValue.side_effect = lambda handle, node, value: 0 if value == mvs.BAYER_RG8 else 1
+
+    def get_int_ex(handle, node, pointer):
+        if node == b"WidthMax":
+            pointer._obj.current = 2448
+            return 0
+        if node == b"HeightMax":
+            pointer._obj.current = 2048
+            return 0
+        return 1
+
+    def get_float(handle, node, pointer):
+        pointer._obj.current = 10_000
+        pointer._obj.minimum, pointer._obj.maximum = 15, 1_000_000
+        return 0
+
+    def node_access(handle, node, pointer):
+        pointer._obj.value = 4
+        return 0
+
+    raw_bayer = (ctypes.c_ubyte * (4 * 2))()
+
+    def get_image_buffer(handle, pointer, timeout):
+        frame = pointer._obj
+        frame.data = ctypes.addressof(raw_bayer)
+        frame.info.width = 4
+        frame.info.height = 2
+        frame.info.pixel_type = mvs.BAYER_RG8
+        frame.info.length = len(raw_bayer)
+        return 0
+
+    def convert_ex(handle, pointer):
+        param = pointer._obj
+        assert (param.width, param.height) == (4, 2)
+        assert param.src_pixel_type == mvs.BAYER_RG8
+        assert param.dst_pixel_type == mvs.RGB8_PACKED
+        dst = (ctypes.c_ubyte * param.dst_buffer_size).from_address(param.dst_buffer)
+        dst[0], dst[1], dst[2] = 200, 100, 50
+        param.dst_len = param.dst_buffer_size
+        return 0
+
+    sdk.GetIntValueEx.side_effect = get_int_ex
+    sdk.GetFloatValue.side_effect = get_float
+    sdk.GetBoolValue.return_value = 1
+    sdk.node_access.side_effect = node_access
+    sdk.GetImageBuffer.side_effect = get_image_buffer
+    sdk.ConvertPixelTypeEx.side_effect = convert_ex
+    monkeypatch.setattr(mvs, "MvsSdk", lambda: sdk)
+
+    backend = mvs.MvsCamera()
+    try:
+        backend.open(device)
+        assert call.SetIntValueEx(ANY, b"OffsetX", 0) in sdk.mock_calls
+        assert call.SetIntValueEx(ANY, b"OffsetY", 0) in sdk.mock_calls
+        assert call.SetIntValueEx(ANY, b"Width", 2448) in sdk.mock_calls
+        assert call.SetIntValueEx(ANY, b"Height", 2048) in sdk.mock_calls
+        packet, _, error = backend.read(None)
+        assert error == ""
+        image, _ = packet
+        assert image.size().toTuple() == (4, 2)
+        assert image.pixelColor(0, 0).getRgb() == (200, 100, 50, 255)
+    finally:
+        backend.close()
 
 
 def test_mvs_applies_manual_settings_and_restores_them_on_exit_or_failure(monkeypatch):
-    device = mvs.MvsDevice(mvs.MODEL, "1")
+    device = mvs.MvsDevice("MV-CS016-10UM", "1")
     sdk = Mock()
     for name in (
         "Initialize",
@@ -223,6 +336,8 @@ def test_mvs_applies_manual_settings_and_restores_them_on_exit_or_failure(monkey
         "OpenDevice",
         "CloseDevice",
         "Finalize",
+        "SetEnumValue",
+        "GetIntValueEx",
         "SetIntValueEx",
         "StartGrabbing",
         "StopGrabbing",
@@ -322,7 +437,7 @@ def test_mvs_applies_manual_settings_and_restores_them_on_exit_or_failure(monkey
 
 def test_mvs_waits_for_a_long_exposure_before_reporting_missing_frames(qt_app, monkeypatch):
     stream = mvs_stream.MvsStream()
-    device = mvs.MvsDevice(mvs.MODEL, "1")
+    device = mvs.MvsDevice("MV-CS016-10UM", "1")
     settings = mvs.CameraSettings(exposure=mvs.FloatControl(10_000_000, True, 15, 10_000_000))
     current_time = 100.0
     errors = []
@@ -353,7 +468,10 @@ def test_mvs_waits_for_a_long_exposure_before_reporting_missing_frames(qt_app, m
 
 def test_mvs_reconnect_discards_in_flight_frame(qt_app, monkeypatch):
     controller = camera.CameraController()
-    devices = [mvs.MvsDevice(mvs.MODEL, serial) for serial in ("1", "2")]
+    devices = [
+        mvs.MvsDevice("MV-CS016-10UM", "1"),
+        mvs.MvsDevice("MV-CS050-10UC", "2"),
+    ]
     controller.mvs.devices = devices
     monkeypatch.setattr(controller.media, "videoInputs", lambda: [])
     backend = controller.mvs.backend
@@ -363,18 +481,20 @@ def test_mvs_reconnect_discards_in_flight_frame(qt_app, monkeypatch):
     controller.frame.connect(delivered.append)
 
     def read(change):
-        image = QImage(mvs.WIDTH, mvs.HEIGHT, QImage.Format.Format_Grayscale8)
         if opened[-1] == devices[0]:
+            image = QImage(1440, 1080, QImage.Format.Format_Grayscale8)
             image.fill(QColor("white"))
             entered.set()
             assert release.wait(5)
         else:
+            image = QImage(2448, 2048, QImage.Format.Format_RGB888)
             image.fill(QColor("black"))
         return (image, time.monotonic()), mvs.CameraSettings(), ""
 
     monkeypatch.setattr(backend, "open", opened.append)
     monkeypatch.setattr(backend, "read", read)
     try:
+        assert controller.format_labels(1) == ["全幅 · 自动识别"]
         controller.open(0)
         pump(qt_app, entered.is_set)
         controller.open(1)
@@ -383,7 +503,12 @@ def test_mvs_reconnect_discards_in_flight_frame(qt_app, monkeypatch):
         release.set()
         pump(qt_app, lambda: bool(delivered))
         assert opened == devices
-        assert controller.metadata()["device_id"] == devices[1].id().hex()
+        meta = controller.metadata()
+        assert meta["device"] == "MV-CS050-10UC"
+        assert meta["device_id"] == devices[1].id().hex()
+        assert (meta["width"], meta["height"]) == (2448, 2048)
+        assert meta["pixel_format"] == "RGB8"
+        assert controller.format_labels(1) == ["2448 × 2048 · RGB8"]
         assert all(image.pixelColor(0, 0) == QColor("black") for image in delivered)
     finally:
         release.set()

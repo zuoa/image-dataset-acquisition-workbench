@@ -222,7 +222,7 @@ def test_mvs_stream_failure_discards_unfinished_recording(qt_app, tmp_path, monk
 
 
 def test_mvs_candling_applies_saved_settings_and_records_readback(qt_app, tmp_path, monkeypatch):
-    from workbench.mvs import MODEL, CameraSettings, FloatControl, MvsDevice, SettingsChange
+    from workbench.mvs import CameraSettings, FloatControl, MvsDevice, SettingsChange
     from workbench.mvs_stream import MvsStream
     from workbench.storage import Workspace
 
@@ -236,7 +236,7 @@ def test_mvs_candling_applies_saved_settings_and_records_readback(qt_app, tmp_pa
     window = MainWindow(workspace, preferences, tmp_path, lock)
     pane = window.capture
     stream = pane.camera.mvs
-    device = MvsDevice(MODEL, "1")
+    device = MvsDevice("MV-CS050-10UC", "1")
     stream.devices = [device]
     monkeypatch.setattr(pane.camera.media, "videoInputs", lambda: [])
     monkeypatch.setattr(stream.backend, "open", lambda _: None)

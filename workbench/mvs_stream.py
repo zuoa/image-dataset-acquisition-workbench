@@ -6,7 +6,7 @@ import time
 from PySide6.QtCore import QObject, Qt, QThreadPool, QTimer, Signal, Slot
 
 from .jobs import Job
-from .mvs import CameraSettings, MvsCamera, MvsError
+from .mvs import CameraSettings, MvsCamera, MvsError, pixel_format_label
 
 
 class MvsStream(QObject):
@@ -30,6 +30,8 @@ class MvsStream(QObject):
         self.discovery_error = ""
         self.sdk_ready = None
         self.device = None
+        self.frame_size = (0, 0)
+        self.pixel_format = ""
         self.settings = CameraSettings()
         self.settings_pending = False
         self.settings_frame_at = 0.0
@@ -115,6 +117,8 @@ class MvsStream(QObject):
             if packet is not None:
                 self.exposure_wait = exposure_seconds
                 image, self._received_at = packet
+                self.frame_size = (image.width(), image.height())
+                self.pixel_format = pixel_format_label(image)
                 adjusted = self.settings_pending
                 if adjusted:
                     self.settings_pending = False
@@ -151,6 +155,8 @@ class MvsStream(QObject):
         self.timer.stop()
         self._generation += 1
         self.device = None
+        self.frame_size = (0, 0)
+        self.pixel_format = ""
         self.active = False
         self.settings = CameraSettings()
         self.settings_pending = False
